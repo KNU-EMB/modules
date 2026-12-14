@@ -18,7 +18,8 @@
 #include <linux/kfifo.h>
 #include <linux/spinlock.h>
 
-#include "../../common/bcm2711_gpio.h"
+#include <linux/io.h>
+#include <linux/of.h>
 
 #define DEVICE_NAME "button"
 
@@ -29,7 +30,30 @@
 #define BUTTON_OUT1_UP 5
 #define BUTTON_OUT2_DOWN 6
 
-static struct bcm2711_gpio gpio;
+//#define GPIO_BASE_ADDR  0x3F200000 /* For RPI 3B+ */
+#define GPIO_BASE_ADDR  0xFE200000 /* For RPI 4B */
+
+/* Covers GPIO pin 5,6,12,13,16,26 */
+static volatile uint32_t *gpfsel0;
+static volatile uint32_t *gpfsel1;
+static volatile uint32_t *gpfsel2;
+static volatile uint32_t *gplev0;
+static volatile uint32_t *gppupdn0;   /* GPIO_PUP_PDN_CNTRL_REG0: GPIO 0~15 */
+static volatile uint32_t *gppupdn1;   /* GPIO_PUP_PDN_CNTRL_REG1: GPIO 16~31 */
+
+/* GPFSEL: 3 bits per pin, 000 = INPUT */
+#define FSEL0_MASK ((0x7 << 15) | (0x7 << 18))             /* GPIO5, 6 */
+#define FSEL1_MASK ((0x7 << 6) | (0x7 << 9) | (0x7 << 18)) /* GPIO12, 13, 16 */
+#define FSEL2_MASK (0x7 << 18)                             /* GPIO26 */
+
+/* GPIO_PUP_PDN_CNTRL_REG: 2 bits per pin, 01 = pull-up */
+#define PUPDN0_MASK ((0x3 << 10) | (0x3 << 12) | (0x3 << 24) | (0x3 << 26)) /* GPIO5, 6, 12, 13 */
+#define PUPDN0_UP   ((0x1 << 10) | (0x1 << 12) | (0x1 << 24) | (0x1 << 26))
+#define PUPDN1_MASK ((0x3 << 0) | (0x3 << 20))                              /* GPIO16, 26 */
+#define PUPDN1_UP   ((0x1 << 0) | (0x1 << 20))
+
+static uint32_t saved_pupdn0;
+static uint32_t saved_pupdn1;
 
 static int major;
 static struct device *dev;
@@ -180,20 +204,69 @@ static void button_sample(uint32_t levels, unsigned long now)
 
 static void button_sample_work(struct work_struct *work)
 {
-    button_sample(bcm2711_gpio_levels(&gpio), jiffies);
+    button_sample(*gplev0, jiffies); // read GPIO0~31 levels (GPLEV0)
     schedule_delayed_work(&sample_work, msecs_to_jiffies(SAMPLE_MS));
+}
+
+static void button_gpio_unmap(void)
+{
+    // clear io mappings
+    iounmap(gpfsel0);
+    iounmap(gpfsel1);
+    iounmap(gpfsel2);
+    iounmap(gplev0);
+    iounmap(gppupdn0);
+    iounmap(gppupdn1);
+}
+
+static int button_gpio_setup(void)
+{
+    /* GPIO_BASE_ADDR is the Pi 4B (BCM2711) address */
+    if (!of_machine_is_compatible("brcm,bcm2711"))
+        return -ENODEV;
+
+    /* gpio code */
+    gpfsel0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x00 , 4);
+    gpfsel1 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x04 , 4);
+    gpfsel2 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x08 , 4);
+    gplev0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x34 , 4);
+    gppupdn0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0xE4 , 4);
+    gppupdn1 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0xE8 , 4);
+    if (!gpfsel0 || !gpfsel1 || !gpfsel2 || !gplev0 || !gppupdn0 || !gppupdn1) {
+        button_gpio_unmap();
+        return -ENOMEM;
+    }
+
+    /* FSEL5,6,12,13,16,26 must still be INPUT (000), or another driver is using them */
+    if ((*gpfsel0 & FSEL0_MASK) || (*gpfsel1 & FSEL1_MASK) || (*gpfsel2 & FSEL2_MASK)) {
+        pr_err("button: a button GPIO is already in use\n");
+        button_gpio_unmap();
+        return -EBUSY;
+    }
+
+    /* save the old pull setting, then pull-up GPIO5,6,12,13,16,26 */
+    saved_pupdn0 = *gppupdn0 & PUPDN0_MASK;
+    saved_pupdn1 = *gppupdn1 & PUPDN1_MASK;
+    *gppupdn0 = (*gppupdn0 & ~PUPDN0_MASK) | PUPDN0_UP;
+    *gppupdn1 = (*gppupdn1 & ~PUPDN1_MASK) | PUPDN1_UP;
+
+    return 0;
+}
+
+static void button_gpio_release(void)
+{
+    /* restore the pull setting from before insmod */
+    *gppupdn0 = (*gppupdn0 & ~PUPDN0_MASK) | saved_pupdn0;
+    *gppupdn1 = (*gppupdn1 & ~PUPDN1_MASK) | saved_pupdn1;
+
+    button_gpio_unmap();
 }
 
 static int __init button_init(void) {
     int ret;
 
     if (!test_mode) {
-        unsigned int i;
-        u32 mask = 0;
-
-        for (i = 0; i < ARRAY_SIZE(button_pins); i++)
-            mask |= BIT(button_pins[i]);
-        ret = bcm2711_gpio_setup(&gpio, mask, false);
+        ret = button_gpio_setup();
         if (ret)
             return ret;
     }
@@ -243,14 +316,14 @@ err_chrdev:
     unregister_chrdev(major, DEVICE_NAME);
 err_map:
     if (!test_mode)
-        bcm2711_gpio_release(&gpio);
+        button_gpio_release();
     return ret;
 }
 
 static void __exit button_exit(void) {
     if (!test_mode) {
         cancel_delayed_work_sync(&sample_work);
-        bcm2711_gpio_release(&gpio);
+        button_gpio_release();
     }
 
     device_destroy(cls, MKDEV(major, 0));
