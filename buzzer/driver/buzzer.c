@@ -8,12 +8,19 @@
 
 #include <linux/version.h>
 
-#include "../../common/bcm2711_gpio.h"
+#include <linux/io.h>
+#include <linux/of.h>
 
 #define DEVICE_NAME "buzzer"
 #define BUZZER_PIN 22
 
-static struct bcm2711_gpio gpio;
+//#define GPIO_BASE_ADDR  0x3F200000 /* For RPI 3B+ */
+#define GPIO_BASE_ADDR  0xFE200000 /* For RPI 4B */
+
+/* Covers GPIO pin 22 */
+static volatile uint32_t *gpfsel2;
+static volatile uint32_t *gpset0;
+static volatile uint32_t *gpclr0;
 
 static int major;
 static struct class *cls;
@@ -33,7 +40,7 @@ static int buzzer_open(struct inode *inode,
 static int buzzer_release(struct inode *inode,
                           struct file *file)
 {
-    bcm2711_gpio_write(&gpio, BUZZER_PIN, 0);
+    *gpclr0 = 1 << BUZZER_PIN; // set GPIO22 to LOW
 
     atomic_set(&already_open, 0);
 
@@ -55,11 +62,11 @@ static ssize_t buzzer_write(struct file *file,
 
     if(value == 1){
 
-        bcm2711_gpio_write(&gpio, BUZZER_PIN, 1);
+        *gpset0 = 1 << BUZZER_PIN; // set GPIO22 to HIGH
     }
     else if(value == 0){
 
-        bcm2711_gpio_write(&gpio, BUZZER_PIN, 0);
+        *gpclr0 = 1 << BUZZER_PIN; // set GPIO22 to LOW
     }
     else{
         return -EINVAL;
@@ -75,11 +82,60 @@ static struct file_operations buzzer_fops = {
     .write = buzzer_write,
 };
 
+static void buzzer_gpio_unmap(void)
+{
+    // clear io mappings
+    iounmap(gpfsel2);
+    iounmap(gpset0);
+    iounmap(gpclr0);
+}
+
+static int buzzer_gpio_setup(void)
+{
+    /* GPIO_BASE_ADDR is the Pi 4B (BCM2711) address */
+    if (!of_machine_is_compatible("brcm,bcm2711"))
+        return -ENODEV;
+
+    /* gpio code */
+    gpfsel2 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x08 , 4);
+    gpset0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x1C , 4);
+    gpclr0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x28 , 4);
+    if (!gpfsel2 || !gpset0 || !gpclr0) {
+        buzzer_gpio_unmap();
+        return -ENOMEM;
+    }
+
+    /* FSEL22 must still be INPUT (000), or another driver is using it */
+    if (*gpfsel2 & (0x7 << 6)) {
+        pr_err("buzzer: GPIO22 is already in use\n");
+        buzzer_gpio_unmap();
+        return -EBUSY;
+    }
+
+    /* reset output status */
+    *gpclr0 = 1 << BUZZER_PIN;
+
+    /* FSEL22 set to OUTPUT */
+    *gpfsel2 = (*gpfsel2 & ~(0x7 << 6)) | (1 << 6);
+
+    return 0;
+}
+
+static void buzzer_gpio_release(void)
+{
+    *gpclr0 = 1 << BUZZER_PIN;
+
+    /* FSEL22 set back to INPUT */
+    *gpfsel2 = *gpfsel2 & ~(0x7 << 6);
+
+    buzzer_gpio_unmap();
+}
+
 static int __init buzzer_init(void)
 {
     int ret;
 
-    ret = bcm2711_gpio_setup(&gpio, BIT(BUZZER_PIN), true);
+    ret = buzzer_gpio_setup();
     if (ret)
         return ret;
 
@@ -122,20 +178,20 @@ err_chrdev:
     unregister_chrdev(major, DEVICE_NAME);
 
 err_map:
-    bcm2711_gpio_release(&gpio);
+    buzzer_gpio_release();
 
     return ret;
 }
 
 static void __exit buzzer_exit(void)
 {
-    bcm2711_gpio_write(&gpio, BUZZER_PIN, 0);
+    *gpclr0 = 1 << BUZZER_PIN; // set GPIO22 to LOW
 
     device_destroy(cls, MKDEV(major, 0));
     class_destroy(cls);
     unregister_chrdev(major, DEVICE_NAME);
 
-    bcm2711_gpio_release(&gpio);
+    buzzer_gpio_release();
 
     pr_info("Buzzer Driver Removed\n");
 }

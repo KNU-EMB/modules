@@ -1,6 +1,6 @@
 # 7-Segment
 
-Raspberry Pi 4B(BCM2711)용 2층 엘리베이터 7-Segment 드라이버입니다. 공통 `common/bcm2711_gpio.h`에서 BCM2711 GPIO 레지스터를 직접 매핑합니다. 적재 전 핀 충돌 확인과 순차 적재는 [루트 README](../README.md#gpio-직접-제어)를 참고하세요.
+Raspberry Pi 4B(BCM2711)용 2층 엘리베이터 7-Segment 드라이버입니다. 수업 10주차 `7segment.c`와 같은 방식으로 `GPIO_BASE_ADDR`(0xFE200000)의 GPFSEL, GPSET0, GPCLR0 레지스터를 `ioremap`해 직접 씁니다. 적재 전 핀 충돌 확인과 순차 적재는 [루트 README](../README.md#gpio-직접-제어)를 참고하세요.
 
 | 신호 | BCM GPIO | 물리 핀 |
 |---|---:|---:|

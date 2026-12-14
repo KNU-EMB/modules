@@ -11,7 +11,8 @@
 
 #include <linux/ioctl.h>
 
-#include "../../common/bcm2711_gpio.h"
+#include <linux/io.h>
+#include <linux/of.h>
 
 #define SSEG_MAGIC 0xBC
 #define SSEG_SET_ALL _IO(SSEG_MAGIC, 0)
@@ -23,7 +24,14 @@
 #define ST_PIN 18
 #define SSEG_COUNT 3
 
-static struct bcm2711_gpio gpio;
+//#define GPIO_BASE_ADDR  0x3F200000 /* For RPI 3B+ */
+#define GPIO_BASE_ADDR  0xFE200000 /* For RPI 4B */
+
+/* Covers GPIO pin 17,18,27 */
+static volatile uint32_t *gpfsel1;
+static volatile uint32_t *gpfsel2;
+static volatile uint32_t *gpset0;
+static volatile uint32_t *gpclr0;
 
 static int major;
 static struct class *cls;
@@ -35,11 +43,14 @@ static void sseg_shift_byte(uint8_t value)
     int bit;
 
     for (bit = 7; bit >= 0; bit--) {
-        bcm2711_gpio_write(&gpio, DS_PIN, !!(value & BIT(bit)));
+        if (value & BIT(bit))
+            *gpset0 = 1 << DS_PIN; // set DS to HIGH
+        else
+            *gpclr0 = 1 << DS_PIN; // set DS to LOW
         udelay(1);
-        bcm2711_gpio_write(&gpio, SH_PIN, 1);
+        *gpset0 = 1 << SH_PIN; // set SH_CP to HIGH
         udelay(1);
-        bcm2711_gpio_write(&gpio, SH_PIN, 0);
+        *gpclr0 = 1 << SH_PIN; // set SH_CP to LOW
     }
 }
 
@@ -50,9 +61,9 @@ static void sseg_display(uint8_t pattern)
     mutex_lock(&sseg_lock);
     for (display = 0; display < SSEG_COUNT; display++)
         sseg_shift_byte(pattern);
-    bcm2711_gpio_write(&gpio, ST_PIN, 1);
+    *gpset0 = 1 << ST_PIN; // set ST_CP to HIGH
     udelay(1);
-    bcm2711_gpio_write(&gpio, ST_PIN, 0);
+    *gpclr0 = 1 << ST_PIN; // set ST_CP to LOW
     mutex_unlock(&sseg_lock);
 }
 
@@ -105,12 +116,66 @@ static const struct file_operations sseg_fops = {
     .unlocked_ioctl = sseg_ioctl,
 };
 
+static void sseg_gpio_unmap(void)
+{
+    // clear io mappings
+    iounmap(gpfsel1);
+    iounmap(gpfsel2);
+    iounmap(gpset0);
+    iounmap(gpclr0);
+}
+
+static int sseg_gpio_setup(void)
+{
+    /* GPIO_BASE_ADDR is the Pi 4B (BCM2711) address */
+    if (!of_machine_is_compatible("brcm,bcm2711"))
+        return -ENODEV;
+
+    /* gpio code */
+    gpfsel1 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x04 , 4);
+    gpfsel2 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x08 , 4);
+    gpset0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x1C , 4);
+    gpclr0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x28 , 4);
+    if (!gpfsel1 || !gpfsel2 || !gpset0 || !gpclr0) {
+        sseg_gpio_unmap();
+        return -ENOMEM;
+    }
+
+    /* FSEL17,18,27 must still be INPUT (000), or another driver is using them */
+    if ((*gpfsel1 & ((0x7 << 21) | (0x7 << 24))) || (*gpfsel2 & (0x7 << 21))) {
+        pr_err("7-segment: GPIO17, 18 or 27 is already in use\n");
+        sseg_gpio_unmap();
+        return -EBUSY;
+    }
+
+    /* reset output status */
+    *gpclr0 = (1 << 17) | (1 << 18) | (1 << 27);
+
+    /* FSEL17,18,27 set to OUTPUT */
+    *gpfsel1 = (*gpfsel1 & ~(0x7 << 21)) | (1 << 21);
+    *gpfsel1 = (*gpfsel1 & ~(0x7 << 24)) | (1 << 24);
+    *gpfsel2 = (*gpfsel2 & ~(0x7 << 21)) | (1 << 21);
+
+    return 0;
+}
+
+static void sseg_gpio_release(void)
+{
+    *gpclr0 = (1 << 17) | (1 << 18) | (1 << 27);
+
+    /* FSEL17,18,27 set back to INPUT */
+    *gpfsel1 = *gpfsel1 & ~((0x7 << 21) | (0x7 << 24));
+    *gpfsel2 = *gpfsel2 & ~(0x7 << 21);
+
+    sseg_gpio_unmap();
+}
+
 static int __init sseg_init(void)
 {
     struct device *dev;
     int ret;
 
-    ret = bcm2711_gpio_setup(&gpio, BIT(DS_PIN) | BIT(SH_PIN) | BIT(ST_PIN), true);
+    ret = sseg_gpio_setup();
     if (ret)
         return ret;
     sseg_display(0x06);
@@ -143,7 +208,7 @@ err_chrdev:
     unregister_chrdev(major, DEVICE_NAME);
 err_blank:
     sseg_display(0x00);
-    bcm2711_gpio_release(&gpio);
+    sseg_gpio_release();
     return ret;
 }
 
@@ -153,7 +218,7 @@ static void __exit sseg_exit(void)
     class_destroy(cls);
     unregister_chrdev(major, DEVICE_NAME);
     sseg_display(0x00);
-    bcm2711_gpio_release(&gpio);
+    sseg_gpio_release();
 }
 
 module_init(sseg_init);
