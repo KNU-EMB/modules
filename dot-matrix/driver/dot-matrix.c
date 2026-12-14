@@ -11,7 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
-#include <linux/of_address.h>
+#include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -42,13 +42,14 @@ static int major;
 
 static struct class *cls;
 
-/* Covers GPIO pin 23,24,25 */
-static void __iomem *gpio_base;
-static void __iomem *gpfsel2;
-static void __iomem *gpset0;
-static void __iomem *gpclr0;
+//#define GPIO_BASE_ADDR  0x3F200000 /* For RPI 3B+ */
+#define GPIO_BASE_ADDR  0xFE200000 /* For RPI 4B */
 
-#define GPIO_SIZE     0x2c
+/* Covers GPIO pin 23,24,25 */
+static volatile uint32_t *gpfsel2;
+static volatile uint32_t *gpset0;
+static volatile uint32_t *gpclr0;
+
 #define DOT_PINS      ((1U << 23) | (1U << 24) | (1U << 25))
 #define FSEL_MASK     ((7U << 9) | (7U << 12) | (7U << 15))
 #define FSEL_OUTPUT   ((1U << 9) | (1U << 12) | (1U << 15))
@@ -130,14 +131,14 @@ static void dot_shift_byte(uint8_t val)
         // set DS to HIGH/LOW
         gp23val = (0x80 & (val << i)) >> 7;
         if (gp23val)
-            writel(1U << 23, gpset0);
+            *gpset0 = 1 << 23;
         else
-            writel(1U << 23, gpclr0);
+            *gpclr0 = 1 << 23;
         udelay(1);
 
-        writel(1U << 24, gpset0); // set SH_CP to HIGH
+        *gpset0 = 1 << 24; // set SH_CP to HIGH
         udelay(1);
-        writel(1U << 24, gpclr0); // set SH_CP to LOW
+        *gpclr0 = 1 << 24; // set SH_CP to LOW
     }
 }
 
@@ -156,9 +157,9 @@ static void dot_show_row(int r)
         dot_shift_byte(COL_BYTE(line[m]));
         dot_shift_byte(ROW_BYTE(r));
     }
-    writel(1U << 25, gpset0); // set ST_CP to HIGH
+    *gpset0 = 1 << 25; // set ST_CP to HIGH
     udelay(1);
-    writel(1U << 25, gpclr0); // set ST_CP to LOW
+    *gpclr0 = 1 << 25; // set ST_CP to LOW
 }
 
 static void dot_blank(void)
@@ -169,9 +170,9 @@ static void dot_blank(void)
         dot_shift_byte(0xFF);
         dot_shift_byte(0x00);
     }
-    writel(1U << 25, gpset0); // set ST_CP to HIGH
+    *gpset0 = 1 << 25; // set ST_CP to HIGH
     udelay(1);
-    writel(1U << 25, gpclr0); // set ST_CP to LOW
+    *gpclr0 = 1 << 25; // set ST_CP to LOW
 }
 
 static enum hrtimer_restart dot_tick(struct hrtimer *t)
@@ -205,51 +206,58 @@ static long dot_ioctl(struct file *filp, unsigned int cmd,
     return SUCCESS;
 }
 
-static void dot_gpio_release(void)
+static void dot_gpio_unmap(void)
 {
-    writel(DOT_PINS, gpclr0);
-    writel(readl(gpfsel2) & ~FSEL_MASK, gpfsel2);
-    iounmap(gpio_base);
+    if (gpfsel2)
+        iounmap(gpfsel2);
+    if (gpset0)
+        iounmap(gpset0);
+    if (gpclr0)
+        iounmap(gpclr0);
 }
 
-static int __init dot_init(void)
+static int dot_gpio_setup(void)
 {
-    struct device_node *node;
-    struct resource res;
-    struct device *dev;
-    uint32_t fsel;
-    int ret;
-
-    /* gpio code */
     if (!of_machine_is_compatible("brcm,bcm2711"))
         return -ENODEV;
-    node = of_find_compatible_node(NULL, NULL, "brcm,bcm2711-gpio");
-    if (!node)
-        return -ENODEV;
-    ret = of_device_is_available(node) ? of_address_to_resource(node, 0, &res) : -ENODEV;
-    of_node_put(node);
-    if (ret)
-        return ret;
-    if (resource_size(&res) < GPIO_SIZE)
-        return -EINVAL;
 
-    gpio_base = ioremap(res.start, GPIO_SIZE);
-    if (!gpio_base)
+    /* gpio code */
+    gpfsel2 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x08 , 4);
+    gpset0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x1C , 4);
+    gpclr0 = (uint32_t*)ioremap(GPIO_BASE_ADDR | 0x28 , 4);
+    if (!gpfsel2 || !gpset0 || !gpclr0) {
+        dot_gpio_unmap();
         return -ENOMEM;
-    gpfsel2 = gpio_base + 0x08;
-    gpset0  = gpio_base + 0x1C;
-    gpclr0  = gpio_base + 0x28;
+    }
 
-    fsel = readl(gpfsel2);
-    if (fsel & FSEL_MASK) {
-        iounmap(gpio_base);
+    if (*gpfsel2 & FSEL_MASK) {
+        pr_err("dot-matrix: GPIO23, 24 or 25 is not in input mode\n");
+        dot_gpio_unmap();
         return -EBUSY;
     }
 
     /* reset output status */
-    writel(DOT_PINS, gpclr0);
+    *gpclr0 = DOT_PINS;
     /* FSEL23,24,25 set to OUTPUT */
-    writel(fsel | FSEL_OUTPUT, gpfsel2);
+    *gpfsel2 = (*gpfsel2 & ~FSEL_MASK) | FSEL_OUTPUT;
+    return 0;
+}
+
+static void dot_gpio_release(void)
+{
+    *gpclr0 = DOT_PINS;
+    *gpfsel2 = *gpfsel2 & ~FSEL_MASK;
+    dot_gpio_unmap();
+}
+
+static int __init dot_init(void)
+{
+    struct device *dev;
+    int ret;
+
+    ret = dot_gpio_setup();
+    if (ret)
+        return ret;
     dot_blank();
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
