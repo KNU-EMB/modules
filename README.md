@@ -10,9 +10,9 @@ Raspberry Pi 4B(BCM2711), 버튼 6개, 능동 부저·NPN, 74HC595 9개, 7-Segme
 | 7-Segment | `/dev/7-segment` | DS 17, SH 27, ST 18 | [7-Segment](7-segment/README.md) |
 | Application | 네 장치 연결 | 직접 GPIO 접근 없음 | [Application](application/README.md) |
 
-## 회로도와 배선
+## 전원 연결
 
-[회로도 및 브레드보드 배치도 v2](docs/circuit/README.md)를 따릅니다. 이 도면의 버튼, 부저, 7세그, 도트 표시부는 모두 **3.3V**를 사용합니다. 5V 핀은 연결하지 않습니다.
+버튼, 부저, 7세그먼트, 도트매트릭스는 모두 **3.3V**를 사용합니다. 5V 핀은 연결하지 않습니다.
 
 ## GPIO 직접 제어
 
